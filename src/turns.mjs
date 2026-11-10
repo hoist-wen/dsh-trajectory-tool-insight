@@ -76,6 +76,10 @@ function ensureTurn(turns, turn, event) {
     prompt: '',
     calls: [],
     byCallId: new Map(),
+    // Ids of the calls the per-turn cap refused. A single unretained call can
+    // be carried by three events (assistant `tool-call` block, canonical
+    // `tool/call`, `tool/result`), so the ids are what keep it counted once.
+    droppedIds: new Set(),
     dropped: 0,
     closed: false,
   }
@@ -99,6 +103,13 @@ function recordCall(entry, raw, limits, canonical) {
     return
   }
   if (entry.calls.length >= limits.maxToolCallsPerTurn) {
+    // Count the overflow, not the events that mention it: without the id set a
+    // dropped call would be counted again by every later event carrying the
+    // same id, which inflated `droppedToolCalls` two- or threefold.
+    if (callId !== '') {
+      if (entry.droppedIds.has(callId)) return
+      entry.droppedIds.add(callId)
+    }
     entry.dropped += 1
     return
   }
@@ -123,10 +134,12 @@ function recordCall(entry, raw, limits, canonical) {
  * and redundant with the calls it describes. Only the tool-call blocks of an
  * assistant message matter here.
  *
- * @param events - raw session events in ascending seq order.
+ * @param events - raw session event logs in ascending seq order.
  * @param limits - caps to apply while projecting.
  * @returns `{ turns, totalTurns }`; `turns` is ordered by ascending turn number
- *   and contains only turns with at least one recorded tool call.
+ *   and contains only turns with at least one recorded tool call. Each entry's
+ *   `droppedToolCalls` counts the calls the per-turn cap refused, once per call
+ *   id, no matter how many events carried that call.
  */
 export function collectTurns(events, limits) {
   const turns = new Map()

@@ -126,6 +126,68 @@ test('the per-turn cap drops overflow and reports the count', () => {
   assert.equal(turns[0].droppedToolCalls, 3)
 })
 
+test('a call refused by the cap is counted once despite three events carrying it', () => {
+  // One turn, five calls, two retained. Each call appears as an assistant
+  // tool-call block, a canonical tool/call event, and a tool/result — the count
+  // must still be the three real overflow calls, not nine.
+  const log = [event(0, 'turn/start', { turn: 1 })]
+  let seq = 1
+  for (let index = 0; index < 5; index += 1) {
+    const callId = `c${index}`
+    log.push(event(seq++, 'assistant/message', {
+      turn: 1,
+      step: 0,
+      message: { content: [{ type: 'tool-call', id: callId, name: 'read', arguments: '{}' }] },
+    }))
+    log.push(event(seq++, 'tool/call', { turn: 1, step: 0, callId, name: 'read', arguments: '{}' }))
+    log.push(event(seq++, 'tool/result', {
+      turn: 1,
+      step: 0,
+      message: { source: { callId }, content: [{ type: 'text', text: 'ok' }] },
+    }))
+  }
+
+  const { turns } = collectTurns(log, { ...LIMITS, maxToolCallsPerTurn: 2 })
+  assert.equal(turns[0].toolCalls.length, 2)
+  assert.equal(turns[0].droppedToolCalls, 3)
+})
+
+test('an overflow call seen only through tool/call and its result is counted once', () => {
+  // A log that never commits assistant tool-call blocks: the call event is
+  // dropped, and its result arrives as an "unknown call" a second time.
+  const log = [event(0, 'turn/start', { turn: 1 })]
+  let seq = 1
+  for (let index = 0; index < 5; index += 1) {
+    const callId = `c${index}`
+    log.push(event(seq++, 'tool/call', { turn: 1, step: 0, callId, name: 'read', arguments: '{}' }))
+    log.push(event(seq++, 'tool/result', {
+      turn: 1,
+      step: 0,
+      message: { source: { callId }, content: [{ type: 'text', text: 'ok' }] },
+    }))
+  }
+
+  const { turns } = collectTurns(log, { ...LIMITS, maxToolCallsPerTurn: 2 })
+  assert.equal(turns[0].toolCalls.length, 2)
+  assert.equal(turns[0].droppedToolCalls, 3)
+})
+
+test('an overflow result with no call id cannot be deduplicated and still counts', () => {
+  // Nothing identifies these results, so each one is a distinct unretained
+  // call: under-counting would be worse than counting them separately.
+  const log = [event(0, 'turn/start', { turn: 1 })]
+  let seq = 1
+  for (let index = 0; index < 3; index += 1) {
+    log.push(event(seq++, 'tool/call', { turn: 1, step: 0, callId: `c${index}`, name: 'read', arguments: '{}' }))
+  }
+  log.push(event(seq++, 'tool/result', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'orphan' }] } }))
+  log.push(event(seq++, 'tool/result', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'orphan' }] } }))
+
+  const { turns } = collectTurns(log, { ...LIMITS, maxToolCallsPerTurn: 1 })
+  assert.equal(turns[0].toolCalls.length, 1)
+  assert.equal(turns[0].droppedToolCalls, 4)
+})
+
 test('only the newest maxTurns survive, and totalTurns still counts the log', () => {
   const log = []
   let seq = 0
