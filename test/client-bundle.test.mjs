@@ -352,15 +352,24 @@ test('the panel offers an empty override box whose note says empty means default
   assert.equal(typeof textarea.props.onChange, 'function')
 })
 
-test('a typed override is shown with its length and is what analyze sends', async () => {
+test('a typed override is shown as active, without a live character count, and is what analyze sends', async () => {
   const typed = '  只看风险，不要复述过程。 '
   const listing = { status: 'ready', totalTurns: 1, route: null, error: null, turns: [] }
   const { state, calls } = mount({ stateSeeds: [listing, new Map(), 0, typed] })
   const tree = renderTree(state, 'session-1')
   const text = collectText(tree).join(' ')
 
-  assert.match(text, new RegExp(`将用 ${typed.trim().length} 个字符覆盖解读提示词`, 'u'))
+  assert.match(text, /将用这段自定义提示词覆盖默认解读提示词/u)
   assert.ok(!text.includes('留空 = 使用默认提示词'))
+
+  // The note says which prompt the next analysis uses, and nothing else — in
+  // particular no live count of what has been typed so far.
+  const note = collectElements(tree).find(element => element.props.className === 'ttis-override-note')
+  assert.ok(note, 'the panel renders the override note')
+  assert.equal(
+    collectText(note).join(''),
+    '将用这段自定义提示词覆盖默认解读提示词（对所有轮次的「分析」生效，不写入会话日志）。默认提示词的安全边界也会被一并替换。',
+  )
 
   const textarea = collectElements(tree).find(element => element.type === 'textarea')
   assert.equal(textarea.props.value, typed)

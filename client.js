@@ -419,7 +419,10 @@ window.__ModuleLoader__.load({
 
       const route = listing.route
       const busy = listing.status === 'loading' || listing.status === 'refreshing'
-      const overrideLength = override.trim().length
+      // Whether an override is in effect, not how long it is: the note below
+      // says which prompt the next analysis will use, never a live character
+      // count.
+      const overrideActive = override.trim() !== ''
       return h('div', { className: 'ttis-root' },
         h('header', { className: 'ttis-head' },
           h('div', { className: 'ttis-head-text' },
@@ -449,9 +452,9 @@ window.__ModuleLoader__.load({
             placeholder: '非空时完全替换默认系统提示词，例如：只关注风险，不要复述过程。留空则使用默认提示词。',
             onChange: event => updateOverride(event.target.value),
           }),
-          h('p', { className: 'ttis-override-note' }, overrideLength === 0
-            ? '留空 = 使用默认提示词；填写后将完全替换系统提示词。只影响后续的「分析」，不写入会话日志。'
-            : `将用 ${overrideLength} 个字符覆盖解读提示词（对所有轮次的「分析」生效，不写入会话日志）。默认提示词的安全边界也会被一并替换。`),
+          h('p', { className: 'ttis-override-note' }, overrideActive
+            ? '将用这段自定义提示词覆盖默认解读提示词（对所有轮次的「分析」生效，不写入会话日志）。默认提示词的安全边界也会被一并替换。'
+            : '留空 = 使用默认提示词；填写后将完全替换系统提示词。只影响后续的「分析」，不写入会话日志。'),
         ),
         h('div', { className: 'ttis-body' },
           listing.status === 'error'
