@@ -316,6 +316,12 @@ window.__ModuleLoader__.load({
       const [listing, setListing] = useState({ status: 'loading', turns: [], totalTurns: 0, route: null, error: null })
       const [analyses, setAnalyses] = useState(() => new Map())
       const [reloadToken, setReloadToken] = useState(0)
+      // Identifies the newest listing request. A response is applied only while
+      // its request is still the newest, so a slow reply can never overwrite
+      // fresher state — including the quiet sync an analysis triggers.
+      const listingRequest = useRef(0)
+      /** The listing read currently in flight, so a newer one can abort it. */
+      const listingAbort = useRef(null)
       // Seeded from the module-level store so the override survives this view
       // being unmounted and remounted, while still dying with the page: it is
       // transient instruction text, not saved state.
@@ -329,13 +335,32 @@ window.__ModuleLoader__.load({
         else overrideNotes.set(sessionId, value)
       }, [sessionId])
 
-      useEffect(() => {
-        if (sessionId === '' || typeof apiRef.current?.listTurns !== 'function') return undefined
+      /**
+       * Read the turn listing once.
+       *
+       * A `quiet` read is the post-analysis sync: it exists only to replace the
+       * counts and prompt excerpts with the log as the host folded it a moment
+       * ago, so it must never flash the header into 「刷新中…」 and, on failure,
+       * must leave the rendered snapshot alone instead of turning the whole
+       * panel into an error.
+       *
+       * At most one listing read is in flight: starting a new one supersedes
+       * the previous, which is then ignored and aborted.
+       *
+       * @param quiet - true for the silent post-analysis sync.
+       */
+      const pullListing = useCallback(quiet => {
+        listingRequest.current += 1
+        const request = listingRequest.current
+        const isCurrent = () => listingRequest.current === request
+        listingAbort.current?.abort()
         const controller = new AbortController()
-        let cancelled = false
-        setListing(previous => ({ ...previous, status: previous.turns.length > 0 ? 'refreshing' : 'loading', error: null }))
+        listingAbort.current = controller
+        if (!quiet) {
+          setListing(previous => ({ ...previous, status: previous.turns.length > 0 ? 'refreshing' : 'loading', error: null }))
+        }
         apiRef.current.listTurns(controller.signal).then(value => {
-          if (cancelled) return
+          if (!isCurrent()) return
           setListing({
             status: 'ready',
             turns: Array.isArray(value?.turns) ? value.turns : [],
@@ -344,14 +369,28 @@ window.__ModuleLoader__.load({
             error: null,
           })
         }).catch(error => {
-          if (cancelled) return
+          if (!isCurrent()) return
+          if (quiet) {
+            // Leave the snapshot alone, but never let a silent failure strand
+            // the header on 「刷新中…」 when this sync superseded a manual read.
+            setListing(previous => (previous.status === 'refreshing' ? { ...previous, status: 'ready' } : previous))
+            return
+          }
           setListing(previous => ({ ...previous, status: 'error', error: describe(error) }))
         })
+      }, [])
+
+      useEffect(() => {
+        if (sessionId === '' || typeof apiRef.current?.listTurns !== 'function') return undefined
+        pullListing(false)
         return () => {
-          cancelled = true
-          controller.abort()
+          // Supersede everything started before this cleanup — the aborted read
+          // and any quiet sync an in-flight analysis is about to trigger — so
+          // only requests of the current generation may touch state.
+          listingRequest.current += 1
+          listingAbort.current?.abort()
         }
-      }, [sessionId, reloadToken])
+      }, [sessionId, reloadToken, pullListing])
 
       const analyze = useCallback(turn => {
         setAnalyses(previous => new Map(previous).set(turn, { status: 'running' }))
@@ -362,10 +401,17 @@ window.__ModuleLoader__.load({
             route: value?.route ?? null,
             truncated: value?.truncated === true,
           }))
+          // The host re-folds the log for every analyze, so the evidence it just
+          // interpreted can be newer than the counts this card was rendered
+          // from. Sync them back without disturbing what the panel shows.
+          pullListing(true)
         }).catch(error => {
           setAnalyses(previous => new Map(previous).set(turn, { status: 'error', error: describe(error) }))
+          // A stale card is the one failure a fresh listing explains: the turn
+          // is still listed, but the host no longer finds tool calls in it.
+          if (error?.code === 'TURN_NOT_FOUND') pullListing(true)
         })
-      }, [])
+      }, [pullListing])
 
       if (sessionId === '') {
         return h('div', { className: 'ttis-root' }, h('p', { className: 'ttis-empty' }, '请先打开一个会话。'))

@@ -387,3 +387,82 @@ test('the override survives a remount for its own session only', () => {
   assert.equal(textareaOf('session-9').props.value, '  记住我  ')
   assert.equal(textareaOf('session-other').props.value, '')
 })
+
+/** A listing with one analyzable turn, plus the routes the panel calls. */
+function listingFixture(callCount = 1) {
+  return {
+    status: 'ready',
+    totalTurns: 1,
+    route: { provider: 'commandcode', model: 'flash', source: 'session' },
+    error: null,
+    turns: [{
+      turn: 3,
+      prompt: '跑测试',
+      droppedToolCalls: 0,
+      toolCalls: Array.from({ length: callCount }, (unused, index) => ({
+        callId: `c${index}`,
+        name: 'read',
+        args: '',
+        result: 'ok',
+        isError: false,
+      })),
+    }],
+  }
+}
+
+/** Click the analysis button of the only turn and wait for both round trips. */
+function clickAnalyze(state) {
+  const button = collectElements(renderTree(state, 'session-1'))
+    .find(element => element.type === 'button' && element.children[0] === '分析')
+  assert.ok(button, 'the turn card offers an 分析 button')
+  button.props.onClick()
+  return new Promise(resolve => setImmediate(resolve))
+}
+
+test('a finished analysis quietly re-reads the listing so its counts cannot go stale', async () => {
+  const fresh = listingFixture(4)
+  const { state, calls } = mount({
+    stateSeeds: [listingFixture(1), new Map(), 0],
+    respond: async ({ url }) => ({ ok: true, value: url.endsWith('.analyze') ? { text: '解读', route: null } : fresh }),
+  })
+
+  await clickAnalyze(state)
+
+  assert.deepEqual(calls.map(call => call.url), [
+    '/api/trajectory-tool-insight.analyze',
+    '/api/trajectory-tool-insight.turns',
+  ])
+  // The sync is a plain re-read of the same session, not a different query.
+  assert.deepEqual(calls[1].body, { sessionId: 'session-1' })
+})
+
+test('a turn whose tool calls the host no longer finds also triggers the re-read', async () => {
+  const { state, calls } = mount({
+    stateSeeds: [listingFixture(1), new Map(), 0],
+    respond: async ({ url }) => (url.endsWith('.analyze')
+      ? { ok: false, error: { code: 'TURN_NOT_FOUND', message: 'no evidence', details: {} } }
+      : { ok: true, value: listingFixture(0) }),
+  })
+
+  await clickAnalyze(state)
+
+  assert.deepEqual(calls.map(call => call.url), [
+    '/api/trajectory-tool-insight.analyze',
+    '/api/trajectory-tool-insight.turns',
+  ])
+})
+
+test('a failed quiet sync leaves the panel alone instead of surfacing an error', async () => {
+  const { state, calls } = mount({
+    stateSeeds: [listingFixture(1), new Map(), 0],
+    respond: async ({ url }) => {
+      if (url.endsWith('.analyze')) return { ok: true, value: { text: '解读', route: null } }
+      throw new Error('network down')
+    },
+  })
+
+  // The click must not produce an unhandled rejection: the sync swallows a
+  // failure because a stale snapshot is better than losing the whole panel.
+  await clickAnalyze(state)
+  assert.equal(calls.length, 2)
+})
