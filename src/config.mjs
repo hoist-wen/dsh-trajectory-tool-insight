@@ -29,11 +29,20 @@ export const CONFIG_DEFAULTS = Object.freeze({
    * `reasoningEffort`, and this deployment's provider forwards exactly those.
    * `low` is therefore the lever that makes a small budget usable.
    *
-   * An adapter that does not offer the requested id should ignore it; to go
-   * back to inheriting the session's effort, set this to ''.
+   * The id vocabulary belongs to the adapter, not to this plugin, so validation
+   * happens in two places rather than against a hard-coded list here:
+   *
+   * 1. **Load time** — the value must look like one identifier (`low`, `high`,
+   *    `max`, ...). A typo such as `high effort` or `HIGH` fails the plugin load
+   *    like every other malformed field.
+   * 2. **Analyze time** — the analyze route asks the llm service which efforts
+   *    the resolved route declares and refuses an undeclared one with the list
+   *    of accepted ids, instead of letting the provider reject it opaquely.
+   *
+   * To go back to inheriting the session's effort, set this to ''.
    */
   reasoningEffort: 'low',
-  /** How many of the newest turns `turns/list` returns. */
+  /** How many of the newest analyzable turns the `.turns` route returns. */
   maxTurns: 50,
   /** Tool calls kept per turn; overflow is reported as `droppedToolCalls`. */
   maxToolCallsPerTurn: 40,
@@ -42,6 +51,19 @@ export const CONFIG_DEFAULTS = Object.freeze({
   maxResultChars: 1_600,
   /** Character cap applied to a turn's own prompt (panel excerpt and evidence). */
   maxPromptChars: 400,
+  /**
+   * Cap on the **whole** evidence JSON of one interpretation, in characters.
+   *
+   * The per-field caps above bound one call; this bounds the request. Without
+   * it, `maxToolCallsPerTurn × (maxArgsChars + maxResultChars)` = 112 000
+   * characters could be sent to produce a 150-character answer, which is pure
+   * input cost. The budget is distributed by weighted water-filling: short texts
+   * are sent whole, long ones are clipped, failing results keep twice the share
+   * of a successful one and, when they do get clipped, the prompt says so.
+   *
+   * `0` disables the budget and restores the unbounded (per-field only) form.
+   */
+  maxEvidenceChars: 12_000,
   /**
    * Output cap and wall-clock cap for one interpretation call.
    *
@@ -68,12 +90,16 @@ const NUMBER_BOUNDS = Object.freeze({
   maxArgsChars: [80, 20_000],
   maxResultChars: [80, 40_000],
   maxPromptChars: [80, 4_000],
+  maxEvidenceChars: [0, 200_000],
   maxOutputTokens: [64, 32_000],
   timeoutMs: [1_000, 900_000],
   maxOverrideChars: [0, 20_000],
 })
 
 const STRING_KEYS = Object.freeze(['defaultProvider', 'defaultModel', 'reasoningEffort'])
+
+/** One adapter effort id: lowercase identifier, empty means "inherit". */
+const REASONING_EFFORT_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/u
 
 function readString(key, value) {
   if (value === undefined || value === null) return undefined
@@ -114,6 +140,15 @@ export function normalizeConfig(raw = {}) {
   for (const key of STRING_KEYS) {
     const value = readString(key, raw[key])
     if (value !== undefined) config[key] = value
+  }
+  if (config.reasoningEffort !== '' && !REASONING_EFFORT_PATTERN.test(config.reasoningEffort)) {
+    // Adapter-owned ids cannot be enumerated here, but "one lowercase
+    // identifier" is universal — and it is what catches a pasted sentence or a
+    // capitalized level before the operator sees a provider failure.
+    throw new TypeError(
+      'trajectory-tool-insight: config.reasoningEffort must be one lowercase effort id '
+      + '(for example low, high, max) or an empty string to inherit the session\'s effort',
+    )
   }
   for (const key of Object.keys(NUMBER_BOUNDS)) {
     const value = readNumber(key, raw[key])

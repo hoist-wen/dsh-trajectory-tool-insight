@@ -219,8 +219,8 @@ test('long arguments and results are clipped, and non-string arguments are seria
 })
 
 test('a malformed log projects to empty output instead of throwing', () => {
-  assert.deepEqual(collectTurns(undefined, LIMITS), { totalTurns: 0, turns: [] })
-  assert.deepEqual(collectTurns([null, 3, 'x', {}], LIMITS), { totalTurns: 0, turns: [] })
+  assert.deepEqual(collectTurns(undefined, LIMITS), { totalTurns: 0, truncatedTurns: 0, turns: [] })
+  assert.deepEqual(collectTurns([null, 3, 'x', {}], LIMITS), { totalTurns: 0, truncatedTurns: 0, turns: [] })
 })
 
 test('a call is attributed to the open turn when its own event omits the turn', () => {
@@ -230,4 +230,63 @@ test('a call is attributed to the open turn when its own event omits the turn', 
   ]
   const { turns } = collectTurns(log, LIMITS)
   assert.equal(turns[0].turn, 7)
+})
+
+test('a failed result keeps its tail, because that is where the cause is', () => {
+  const head = 'build output line\n'.repeat(40)
+  const tail = 'Error: assertion failed at src/a.ts:12'
+  const log = [
+    event(0, 'turn/start', { turn: 1 }),
+    event(1, 'tool/call', { turn: 1, step: 0, callId: 'c1', name: 'pwsh', arguments: '{}' }),
+    event(2, 'tool/result', {
+      turn: 1,
+      step: 0,
+      message: { source: { callId: 'c1' }, toolCallId: 'c1', isError: true, content: [{ type: 'text', text: `${head}${tail}` }] },
+    }),
+  ]
+  const { turns } = collectTurns(log, { ...LIMITS, maxResultChars: 60 })
+  const { result } = turns[0].toolCalls[0]
+  assert.equal(result.length, 60)
+  assert.ok(result.endsWith(tail), 'the failing tail survives the cap')
+  assert.ok(result.startsWith('…'))
+})
+
+test('a successful result still keeps its head', () => {
+  const log = [
+    event(0, 'turn/start', { turn: 1 }),
+    event(1, 'tool/call', { turn: 1, step: 0, callId: 'c1', name: 'read', arguments: '{}' }),
+    event(2, 'tool/result', {
+      turn: 1,
+      step: 0,
+      message: { source: { callId: 'c1' }, toolCallId: 'c1', content: [{ type: 'text', text: `export const a = 1${'x'.repeat(200)}` }] },
+    }),
+  ]
+  const { turns } = collectTurns(log, { ...LIMITS, maxResultChars: 40 })
+  assert.ok(turns[0].toolCalls[0].result.startsWith('export const a = 1'))
+  assert.ok(turns[0].toolCalls[0].result.endsWith('…'))
+})
+
+test('turns without tool calls do not consume the maxTurns window', () => {
+  // Twenty turns with calls, then forty conversational turns: the window must
+  // still reach back to the analyzable ones instead of returning nothing.
+  const log = []
+  let seq = 0
+  for (let turn = 1; turn <= 60; turn += 1) {
+    log.push(event(seq++, 'turn/start', { turn }))
+    if (turn <= 20) {
+      log.push(event(seq++, 'tool/call', { turn, step: 0, callId: `c${turn}`, name: 'read', arguments: '{}' }))
+    }
+    log.push(event(seq++, 'turn/end', { turn, reason: { kind: 'stop' } }))
+  }
+
+  const { turns, totalTurns, truncatedTurns } = collectTurns(log, { ...LIMITS, maxTurns: 8 })
+  assert.equal(totalTurns, 60)
+  assert.deepEqual(turns.map(turn => turn.turn), [13, 14, 15, 16, 17, 18, 19, 20])
+  // 20 analyzable turns, 8 kept, so 12 older ones are hidden by the window.
+  assert.equal(truncatedTurns, 12)
+})
+
+test('a log that fits the window reports no hidden turns', () => {
+  const { truncatedTurns } = collectTurns(sampleLog(), LIMITS)
+  assert.equal(truncatedTurns, 0)
 })

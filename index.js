@@ -5,7 +5,7 @@
  * contributes exactly two authenticated HTTP routes and never writes to the
  * session log:
  *
- * - `POST /api/trajectory-tool-insight.turns`   `{ sessionId }` → `{ turns, totalTurns, route }`
+ * - `POST /api/trajectory-tool-insight.turns`   `{ sessionId }` → `{ turns, totalTurns, truncatedTurns, route, limits }`
  * - `POST /api/trajectory-tool-insight.analyze` `{ sessionId, turn }` → `{ text, route, usage, finish, truncated }`
  *
  * Both are **exact Fetch routes under the shared `/api` channel** rather than a
@@ -126,15 +126,26 @@ function readOverride(payload, settings) {
 function loggedRequestConfig(ctx, sessionId) {
   const agents = optionalService(ctx, 'agents')
   if (agents === null || typeof agents.get !== 'function') return null
-  const config = agents.get(sessionId)?.session?.requestHeader?.()?.config
-  return config !== null && typeof config === 'object' ? config : null
+  // Route resolution is a best-effort chain with a documented fallback for every
+  // step, so a service that throws must degrade to "this step says nothing"
+  // instead of failing the whole panel.
+  try {
+    const config = agents.get(sessionId)?.session?.requestHeader?.()?.config
+    return config !== null && typeof config === 'object' ? config : null
+  } catch {
+    return null
+  }
 }
 
 /** The deployment-wide default model selection. */
 function defaultSelection(ctx) {
   const service = optionalService(ctx, 'agentDefaultModel')
   if (service === null || typeof service.currentSelection !== 'function') return null
-  return service.currentSelection() ?? null
+  try {
+    return service.currentSelection() ?? null
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -148,10 +159,13 @@ function defaultSelection(ctx) {
  * @param settings - validated configuration.
  * @param sessionId - the session to fold.
  * @param signal - the request's cancellation signal.
- * @returns `{ turns, totalTurns, route }`.
+ * @returns `{ turns, totalTurns, truncatedTurns, route }`.
  */
 async function readSession(ctx, settings, sessionId, signal) {
   const observation = await ctx.sessionQuery.observeSession(sessionId, { signal })
+  if (observation === null || typeof observation !== 'object') {
+    throw new ToolInsightError('SESSION_UNAVAILABLE', `Session ${sessionId} could not be observed.`)
+  }
   try {
     const route = resolveRoute({
       projection: observation.projections?.values?.modelSelection,
@@ -161,8 +175,70 @@ async function readSession(ctx, settings, sessionId, signal) {
     })
     return { ...collectTurns(observation.events, turnLimits(settings)), route }
   } finally {
-    observation[Symbol.dispose]?.()
+    try {
+      observation[Symbol.dispose]?.()
+    } catch {
+      // A failed release must not replace the answer, nor mask the real error
+      // that brought us here.
+    }
   }
+}
+
+/**
+ * The panel-side caps the browser cannot otherwise know.
+ *
+ * `maxOverrideChars` only exists in the host configuration, so without it the
+ * panel can only discover the cap by sending an over-long prompt and reading the
+ * rejection.
+ */
+function listingLimits(settings) {
+  return { maxOverrideChars: settings.maxOverrideChars }
+}
+
+/** One adapter reasoning effort id, or `''` when the value does not carry one. */
+function effortId(value) {
+  const id = value?.id
+  return typeof id === 'string' ? id.trim() : ''
+}
+
+/**
+ * Refuse a configured reasoning effort the resolved route does not declare.
+ *
+ * The id vocabulary is adapter-owned (`low | high | max` on one provider,
+ * `off | low | high | max` on another), so this asks the llm service rather than
+ * carrying a hard-coded list. Every failure of the query itself is ignored: an
+ * unknown route, an older host without `resolveModelInfo`, or a route that
+ * declares no reasoning control keeps the previous behaviour of forwarding the
+ * value and letting DSH decide.
+ *
+ * @param ctx - plugin context carrying `llm`.
+ * @param route - the route the call will use; only provider/model are read.
+ * @param effort - the configured effort, or `''` to inherit.
+ * @throws {ToolInsightError} when the route lists efforts and excludes this one.
+ */
+async function assertReasoningEffort(ctx, route, effort) {
+  if (!effort) return
+  // No resolved route is not this check's business: `runInterpretation` reports
+  // MODEL_NOT_CONFIGURED for it, with the right code for the panel.
+  if (!route?.provider || !route?.model) return
+  const llm = ctx.llm
+  if (llm === null || typeof llm !== 'object' || typeof llm.resolveModelInfo !== 'function') return
+  let info
+  try {
+    info = await llm.resolveModelInfo(route.provider, route.model)
+  } catch {
+    return
+  }
+  const efforts = Array.isArray(info?.reasoning?.efforts)
+    ? info.reasoning.efforts.map(effortId).filter(id => id !== '')
+    : []
+  if (efforts.length === 0 || efforts.includes(effort)) return
+  throw new ToolInsightError(
+    'REASONING_EFFORT_UNSUPPORTED',
+    `模型 ${route.provider}/${route.model} 不接受 reasoningEffort="${effort}"。`
+    + `可用值：${efforts.join(' | ')}；或把配置里的 reasoningEffort 设为空字符串，以沿用会话自己的强度。`,
+    { requested: effort, efforts },
+  )
 }
 
 /**
@@ -201,8 +277,9 @@ export function apply(ctx, rawConfig = {}) {
     fetch: request => guard(async () => {
       const payload = await readJson(request)
       const sessionId = readSessionId(payload)
-      const { turns, totalTurns, route } = await readSession(ctx, settings, sessionId, request.signal)
-      return { sessionId, totalTurns, turns, route }
+      const { turns, totalTurns, truncatedTurns, route } =
+        await readSession(ctx, settings, sessionId, request.signal)
+      return { sessionId, totalTurns, truncatedTurns, turns, route, limits: listingLimits(settings) }
     }),
   })
 
@@ -222,14 +299,16 @@ export function apply(ctx, rawConfig = {}) {
       }
       // The configured effort, when set, wins over the inherited session route:
       // it is the documented lever for a model that burns the whole output
-      // budget on reasoning.
+      // budget on reasoning. It is also checked against what the route declares,
+      // so a typo fails here with the accepted ids instead of at the provider.
       const effectiveRoute = settings.reasoningEffort
         ? { ...route, reasoningEffort: settings.reasoningEffort }
         : route
+      await assertReasoningEffort(ctx, route, settings.reasoningEffort)
       const result = await runInterpretation(ctx.llm, {
         route: effectiveRoute,
         system: buildSystemPrompt(override),
-        user: buildAnalysisPrompt(target),
+        user: buildAnalysisPrompt(target, { maxEvidenceChars: settings.maxEvidenceChars }),
         maxOutputTokens: settings.maxOutputTokens,
         timeoutMs: settings.timeoutMs,
         signal: request.signal,

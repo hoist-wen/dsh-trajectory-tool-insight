@@ -1,9 +1,9 @@
 /**
  * One diagnosable failure raised by this plugin's own layers.
  *
- * The RPC handler turns it into a `ConnectionRpcFailure` carrying `code`, so
- * the browser can distinguish "no model configured" from "the model failed"
- * without parsing an English message.
+ * The route guard serializes it as `{ ok: false, error: { code, message,
+ * details } }` inside an HTTP 200 body, so the browser can distinguish "no model
+ * configured" from "the model failed" without parsing an English message.
  */
 export class ToolInsightError extends Error {
   /**

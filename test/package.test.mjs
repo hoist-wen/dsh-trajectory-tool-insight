@@ -292,3 +292,146 @@ test('maxOverrideChars is enforced from configuration, not hard-coded', async ()
   assert.equal(answer.ok, false)
   assert.equal(answer.error.details.maxOverrideChars, 5)
 })
+
+/** Apply the plugin with a real configuration, then call one route. */
+async function callWithConfig(host, config, path, body, extra = {}) {
+  const routes = []
+  host.apply({
+    get: () => undefined,
+    ...extra,
+    connection: { fetch: { register: route => { routes.push(route); return () => {} } } },
+  }, config)
+  const route = routes.find(candidate => candidate.path === path)
+  assert.ok(route, `${path} is registered`)
+  return (await route.fetch(request(body))).json()
+}
+
+const TURNS = '/api/trajectory-tool-insight.turns'
+const ANALYZE = '/api/trajectory-tool-insight.analyze'
+
+test('a throwing optional service degrades to the next route candidate', async () => {
+  // The chain documented in route.mjs has four steps; a service that throws is
+  // one step saying nothing, not a reason to fail the whole panel.
+  const host = await import(new URL('index.js', root))
+  const observation = { ...observationWithOneTurn(), projections: { values: {} } }
+  const answer = await callWithConfig(host, { defaultProvider: 'p', defaultModel: 'm' }, TURNS, { sessionId: 's' }, {
+    sessionQuery: { observeSession: async () => observation },
+    get: name => (name === 'agents' ? { get() { throw new Error('session is gone') } } : undefined),
+  })
+
+  assert.equal(answer.ok, true)
+  assert.deepEqual(answer.value.route, { provider: 'p', model: 'm', source: 'config' })
+})
+
+test('a throwing default-model service is skipped as well', async () => {
+  const host = await import(new URL('index.js', root))
+  const observation = { ...observationWithOneTurn(), projections: { values: {} } }
+  const answer = await callWithConfig(host, { defaultProvider: 'p', defaultModel: 'm' }, TURNS, { sessionId: 's' }, {
+    sessionQuery: { observeSession: async () => observation },
+    get: name => (name === 'agentDefaultModel' ? { currentSelection() { throw new Error('not ready') } } : undefined),
+  })
+
+  assert.equal(answer.ok, true)
+  assert.equal(answer.value.route.source, 'config')
+})
+
+test('an unobservable session is named, not reported as a TypeError', async () => {
+  const host = await import(new URL('index.js', root))
+  const answer = await callRoute(host, TURNS, { sessionId: 's' }, {
+    sessionQuery: { observeSession: async () => undefined },
+  })
+
+  assert.equal(answer.ok, false)
+  assert.equal(answer.error.code, 'SESSION_UNAVAILABLE')
+  assert.match(answer.error.message, /s/u)
+})
+
+test('a failing release does not replace a successful read', async () => {
+  const host = await import(new URL('index.js', root))
+  const observation = {
+    ...observationWithOneTurn(),
+    [Symbol.dispose]() { throw new Error('release failed') },
+  }
+  const answer = await callRoute(host, TURNS, { sessionId: 's' }, {
+    sessionQuery: { observeSession: async () => observation },
+  })
+
+  assert.equal(answer.ok, true)
+  assert.equal(answer.value.turns.length, 1)
+})
+
+test('the listing reports the window it applied and the cap the panel cannot guess', async () => {
+  const host = await import(new URL('index.js', root))
+  const answer = await callWithConfig(host, { maxTurns: 7, maxOverrideChars: 33 }, TURNS, { sessionId: 's' }, {
+    sessionQuery: { observeSession: async () => observationWithOneTurn() },
+  })
+
+  assert.equal(answer.ok, true)
+  assert.deepEqual(answer.value.limits, { maxOverrideChars: 33 })
+  assert.equal(answer.value.truncatedTurns, 0)
+  assert.equal(answer.value.totalTurns, 1)
+})
+
+/** An llm stub that records requests and declares a reasoning control. */
+function capabilityLlm(efforts) {
+  const llm = recordingLlm()
+  llm.resolveModelInfo = async () => ({
+    provider: 'p',
+    model: 'm',
+    reasoning: { efforts: efforts.map(id => ({ id, name: id })) },
+  })
+  return llm
+}
+
+test('a configured reasoning effort the route does not declare fails with the accepted ids', async () => {
+  const host = await import(new URL('index.js', root))
+  const llm = capabilityLlm(['low', 'high', 'max'])
+  const answer = await callWithConfig(host, { reasoningEffort: 'off' }, ANALYZE, { sessionId: 's', turn: 1 }, {
+    sessionQuery: { observeSession: async () => observationWithOneTurn() },
+    llm,
+  })
+
+  assert.equal(answer.ok, false)
+  assert.equal(answer.error.code, 'REASONING_EFFORT_UNSUPPORTED')
+  assert.deepEqual(answer.error.details.efforts, ['low', 'high', 'max'])
+  assert.match(answer.error.message, /off/u)
+  // The provider is never bothered with a call DSH would reject anyway.
+  assert.equal(llm.calls.length, 0)
+})
+
+test('a declared reasoning effort is forwarded to the provider', async () => {
+  const host = await import(new URL('index.js', root))
+  const llm = capabilityLlm(['low', 'high', 'max'])
+  const answer = await callWithConfig(host, { reasoningEffort: 'max' }, ANALYZE, { sessionId: 's', turn: 1 }, {
+    sessionQuery: { observeSession: async () => observationWithOneTurn() },
+    llm,
+  })
+
+  assert.equal(answer.ok, true)
+  assert.equal(llm.calls[0].reasoningEffort, 'max')
+})
+
+test('a route that cannot be interrogated keeps the previous forwarding behaviour', async () => {
+  const host = await import(new URL('index.js', root))
+  const llm = recordingLlm()
+  llm.resolveModelInfo = async () => { throw new Error('adapter offline') }
+  const answer = await callWithConfig(host, { reasoningEffort: 'max' }, ANALYZE, { sessionId: 's', turn: 1 }, {
+    sessionQuery: { observeSession: async () => observationWithOneTurn() },
+    llm,
+  })
+
+  assert.equal(answer.ok, true)
+  assert.equal(llm.calls[0].reasoningEffort, 'max')
+})
+
+test('a route that declares no reasoning control is left alone', async () => {
+  const host = await import(new URL('index.js', root))
+  const llm = capabilityLlm([])
+  const answer = await callWithConfig(host, { reasoningEffort: 'max' }, ANALYZE, { sessionId: 's', turn: 1 }, {
+    sessionQuery: { observeSession: async () => observationWithOneTurn() },
+    llm,
+  })
+
+  assert.equal(answer.ok, true)
+  assert.equal(llm.calls[0].reasoningEffort, 'max')
+})

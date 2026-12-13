@@ -23,6 +23,7 @@ function createReactStub(stateSeeds = []) {
     },
     useEffect: () => {},
     useCallback: fn => fn,
+    useMemo: fn => fn(),
   }
 }
 
@@ -474,4 +475,89 @@ test('a failed quiet sync leaves the panel alone instead of surfacing an error',
   // failure because a stale snapshot is better than losing the whole panel.
   await clickAnalyze(state)
   assert.equal(calls.length, 2)
+})
+
+test('the override box enforces the host cap instead of letting a click discover it', () => {
+  const listing = {
+    status: 'ready',
+    totalTurns: 0,
+    route: null,
+    error: null,
+    turns: [],
+    limits: { maxOverrideChars: 120 },
+  }
+  const tree = renderTree(mount({ stateSeeds: [listing] }).state, 's')
+  const textarea = collectElements(tree).find(element => element.type === 'textarea')
+
+  assert.equal(textarea.props.maxLength, 120)
+  assert.equal(textarea.props.disabled, false)
+})
+
+test('a deployment that forbids overrides disables the box and says why', () => {
+  const listing = {
+    status: 'ready',
+    totalTurns: 0,
+    route: null,
+    error: null,
+    turns: [],
+    limits: { maxOverrideChars: 0 },
+  }
+  const tree = renderTree(mount({ stateSeeds: [listing] }).state, 's')
+  const textarea = collectElements(tree).find(element => element.type === 'textarea')
+
+  assert.equal(textarea.props.maxLength, 0)
+  assert.equal(textarea.props.disabled, true)
+  assert.match(collectText(tree).join(' '), /禁用提示词覆盖/u)
+})
+
+test('a listing without limits keeps the previous box behaviour', () => {
+  const listing = { status: 'ready', totalTurns: 0, route: null, error: null, turns: [] }
+  const tree = renderTree(mount({ stateSeeds: [listing] }).state, 's')
+  const textarea = collectElements(tree).find(element => element.type === 'textarea')
+
+  assert.equal(textarea.props.maxLength, undefined)
+  assert.equal(textarea.props.disabled, false)
+})
+
+test('a window that hid older turns says so instead of implying they do not exist', () => {
+  const listing = {
+    status: 'ready',
+    totalTurns: 120,
+    truncatedTurns: 12,
+    route: null,
+    error: null,
+    turns: [{ turn: 100, prompt: '', droppedToolCalls: 0, toolCalls: [{ callId: 'c', name: 'read', args: '', isError: false }] }],
+  }
+  const text = renderView(mount({ stateSeeds: [listing] }).state, 's')
+
+  assert.match(text, /共 120 轮轨迹 · 可解读 1 轮（更早的 12 轮未显示）/u)
+})
+
+test('a finished analysis shows what it cost', () => {
+  const listing = listingFixture(1)
+  const analyses = new Map([[3, {
+    status: 'ready',
+    text: '结论',
+    route: null,
+    truncated: false,
+    usage: { input: 12_400, output: 320 },
+  }]])
+  const text = renderView(mount({ stateSeeds: [listing, analyses, 0] }).state, 's')
+
+  assert.match(text, /输入 12\.4k \/ 输出 320 tokens/u)
+})
+
+test('an analysis reads the listing once it is done and carries an abort signal', async () => {
+  const { state, calls } = mount({
+    stateSeeds: [listingFixture(1), new Map(), 0],
+    respond: async ({ url }) => ({
+      ok: true,
+      value: url.endsWith('.analyze') ? { text: '解读', route: null, usage: { inputTokens: 10, outputTokens: 2 } } : listingFixture(1),
+    }),
+  })
+
+  await clickAnalyze(state)
+
+  assert.ok(calls[0].signal instanceof AbortSignal, 'the analyze request can be cancelled')
+  assert.ok(calls[1].signal instanceof AbortSignal, 'the quiet sync can be cancelled')
 })

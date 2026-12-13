@@ -86,3 +86,23 @@ test('maxOverrideChars bounds the panel override and accepts zero as "no overrid
   assert.throws(() => normalizeConfig({ maxOverrideChars: 20_001 }), /config\.maxOverrideChars/u)
   assert.throws(() => normalizeConfig({ maxOverrideChars: -1 }), /config\.maxOverrideChars/u)
 })
+
+test('maxEvidenceChars is a bounded total budget, and 0 restores the unbounded form', () => {
+  assert.equal(CONFIG_DEFAULTS.maxEvidenceChars, 12_000)
+  assert.equal(normalizeConfig({ maxEvidenceChars: 0 }).maxEvidenceChars, 0)
+  assert.equal(normalizeConfig({ maxEvidenceChars: 200_000 }).maxEvidenceChars, 200_000)
+  assert.throws(() => normalizeConfig({ maxEvidenceChars: 200_001 }), /config\.maxEvidenceChars/u)
+  assert.throws(() => normalizeConfig({ maxEvidenceChars: -1 }), /config\.maxEvidenceChars/u)
+})
+
+test('reasoningEffort must look like one adapter effort id', () => {
+  // The id vocabulary is adapter-owned, so only the shape is enforced here; the
+  // analyze route checks membership against the resolved route.
+  assert.throws(() => normalizeConfig({ reasoningEffort: 'high effort' }), /config\.reasoningEffort/u)
+  assert.throws(() => normalizeConfig({ reasoningEffort: 'HIGH' }), /config\.reasoningEffort/u)
+  // Whitespace trims to "inherit", which is what an untouched field means.
+  assert.equal(normalizeConfig({ reasoningEffort: '  ' }).reasoningEffort, '')
+  assert.equal(normalizeConfig({ reasoningEffort: ' low ' }).reasoningEffort, 'low')
+  assert.equal(normalizeConfig({ reasoningEffort: 'minimal' }).reasoningEffort, 'minimal')
+  assert.equal(normalizeConfig({ reasoningEffort: '' }).reasoningEffort, '')
+})

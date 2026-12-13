@@ -43,12 +43,26 @@ function clip(value, limit) {
   return `${text.slice(0, Math.max(0, limit - 1))}…`
 }
 
-function blocksToText(content, limit) {
+/**
+ * The same cap, keeping the **end** of the text.
+ *
+ * A failing tool's useful part is its tail: the last lines of stderr, the stack,
+ * the assertion that broke. Head-clipping a failed result would cut exactly the
+ * evidence the interpretation is supposed to explain.
+ */
+function clipTail(value, limit) {
+  if (typeof value !== 'string') return ''
+  const text = value.trim()
+  if (text.length <= limit) return text
+  return `…${text.slice(text.length - Math.max(0, limit - 1))}`
+}
+
+function blocksToText(content, limit, fromEnd = false) {
   const parts = asArray(content).flatMap(block => {
     const text = asObject(block).text
     return typeof text === 'string' && text.length > 0 ? [text] : []
   })
-  return clip(parts.join('\n'), limit)
+  return fromEnd ? clipTail(parts.join('\n'), limit) : clip(parts.join('\n'), limit)
 }
 
 function safeTurnNumber(value) {
@@ -136,10 +150,12 @@ function recordCall(entry, raw, limits, canonical) {
  *
  * @param events - raw session event logs in ascending seq order.
  * @param limits - caps to apply while projecting.
- * @returns `{ turns, totalTurns }`; `turns` is ordered by ascending turn number
- *   and contains only turns with at least one recorded tool call. Each entry's
- *   `droppedToolCalls` counts the calls the per-turn cap refused, once per call
- *   id, no matter how many events carried that call.
+ * @returns `{ turns, totalTurns, truncatedTurns }`; `turns` is ordered by
+ *   ascending turn number and contains only turns with at least one recorded
+ *   tool call. Each entry's `droppedToolCalls` counts the calls the per-turn cap
+ *   refused, once per call id, no matter how many events carried that call.
+ *   `truncatedTurns` counts the analyzable turns the `maxTurns` window left out,
+ *   so the panel can say so instead of implying they do not exist.
  */
 export function collectTurns(events, limits) {
   const turns = new Map()
@@ -206,7 +222,9 @@ export function collectTurns(events, limits) {
         200,
       )
       const isError = carrier.isError === true || message.isError === true
-      const resultText = blocksToText(carrier.content, limits.maxResultChars)
+      // A failed result keeps its tail; a successful one keeps its head. See
+      // {@link clipTail} for why.
+      const resultText = blocksToText(carrier.content, limits.maxResultChars, isError)
       const turn = safeTurnNumber(data.turn) ?? openTurn
       if (turn === null) continue
       const entry = ensureTurn(turns, turn, event)
@@ -232,9 +250,14 @@ export function collectTurns(events, limits) {
   }
 
   const ordered = [...turns.values()].sort((left, right) => left.turn - right.turn)
-  const retained = ordered.slice(-limits.maxTurns)
+  // The window is applied to the turns this surface actually returns: a turn
+  // without tool calls has nothing to interpret, so letting it consume a slot
+  // would shrink the panel's reach for no reason.
+  const analyzable = ordered.filter(entry => entry.calls.length > 0)
+  const retained = analyzable.slice(-limits.maxTurns)
   return {
     totalTurns: ordered.length,
+    truncatedTurns: analyzable.length - retained.length,
     turns: retained.map(entry => ({
       turn: entry.turn,
       seq: entry.seq,
@@ -250,6 +273,6 @@ export function collectTurns(events, limits) {
         result: call.result,
         isError: call.isError,
       })),
-    })).filter(entry => entry.toolCalls.length > 0),
+    })),
   }
 }

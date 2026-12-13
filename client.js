@@ -6,9 +6,9 @@
  * tabs. It claims no layout of its own: no shell overlay, no width drag, no
  * DOM injection outside its own subtree.
  *
- * Everything the panel shows comes from the host channel `/trajectory-tool-insight`; this
- * bundle never reads the session log directly, so the raw log stays the single
- * source of truth.
+ * Everything the panel shows comes from this plugin's own exact `/api` routes
+ * (`/api/trajectory-tool-insight.turns` and `.analyze`); this bundle never reads
+ * the session log directly, so the raw log stays the single source of truth.
  *
  * The bundle body is authored source, not a build artifact: it is one
  * self-contained factory whose only external is React, exactly like the
@@ -18,7 +18,7 @@ window.__ModuleLoader__.load({
   id: '@hoist-wen/dsh-trajectory-tool-insight',
   factory: (require) => {
     const React = require('react')
-    const { createElement: h, useCallback, useEffect, useRef, useState } = React
+    const { createElement: h, useCallback, useEffect, useMemo, useRef, useState } = React
 
     const PLUGIN_ID = '@hoist-wen/dsh-trajectory-tool-insight'
     const VIEW_SLOT = 'conversation.view'
@@ -51,6 +51,8 @@ window.__ModuleLoader__.load({
       MODEL_TOOL_CALL: '解读模型尝试调用工具，已中止。',
       MODEL_EMPTY_OUTPUT: '模型没有返回可见文本。',
       MODEL_NO_OUTPUT: '模型把全部输出预算用在了推理上，没有产出正文。预算是「推理 + 正文」的合计上限，无法只算正文；请把 maxOutputTokens 调大，或把 reasoningEffort 调低。',
+      REASONING_EFFORT_UNSUPPORTED: '插件配置的 reasoningEffort 这个模型不支持，报错信息里列了可用值；也可以把它设为空字符串以沿用会话自己的强度。',
+      SESSION_UNAVAILABLE: '读不到这个会话，可能已被删除或归档，请刷新会话列表后重试。',
       TURN_NOT_FOUND: '该轮次没有可解读的工具调用，请刷新后重试。',
       'bad-request': '请求参数不合法，插件与宿主版本可能不一致。',
       'http-401': '浏览器会话未鉴权，请刷新页面。',
@@ -147,6 +149,9 @@ window.__ModuleLoader__.load({
 .ttis-analysis-head .ttis-muted { font-weight: 400; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ttis-analysis-error { background: transparent; border-color: var(--ttis-alert); }
 .ttis-warn { color: var(--ttis-alert); font-weight: 400; }
+/* Equal specificity with the ellipsised route label above, declared later on
+   purpose: the token counts must keep their width instead of being clipped. */
+.ttis-analysis-head .ttis-usage { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
 .ttis-muted { color: var(--ttis-muted); }
 .ttis-code { margin: 4px 0 0; font-size: 11px; color: var(--ttis-muted); }
 .ttis-text p { margin: 0 0 6px; overflow-wrap: anywhere; }
@@ -181,6 +186,36 @@ window.__ModuleLoader__.load({
         message: typeof error?.message === 'string' && error.message ? error.message : String(error ?? '未知错误'),
         hint: ERROR_HINTS[code] ?? '',
       }
+    }
+
+    /**
+     * One structured failure, rendered the same way in the listing and in a
+     * turn's analysis.
+     */
+    function errorBlock(error) {
+      return h('div', { className: 'ttis-analysis ttis-analysis-error', role: 'alert' },
+        h('p', null, error.message),
+        error.hint ? h('p', { className: 'ttis-muted' }, error.hint) : null,
+        error.code ? h('p', { className: 'ttis-code' }, error.code) : null,
+      )
+    }
+
+    /** The usage half of an answer, kept only when the provider reported numbers. */
+    function usageOf(value) {
+      if (value === null || typeof value !== 'object') return null
+      const input = Number.isFinite(value.inputTokens) ? value.inputTokens : null
+      const output = Number.isFinite(value.outputTokens) ? value.outputTokens : null
+      return input === null && output === null ? null : { input, output }
+    }
+
+    function formatTokens(count) {
+      if (!Number.isFinite(count)) return '?'
+      return count >= 1_000 ? `${(count / 1_000).toFixed(1)}k` : String(count)
+    }
+
+    /** What one answered turn cost, as reported by the provider. */
+    function usageLabel(usage) {
+      return `输入 ${formatTokens(usage.input)} / 输出 ${formatTokens(usage.output)} tokens`
     }
 
     function makeApi(sessionId) {
@@ -253,7 +288,13 @@ window.__ModuleLoader__.load({
     function subtitle(listing) {
       if (listing.status === 'loading') return '正在读取会话轨迹…'
       if (listing.status === 'error') return '读取失败'
-      return `共 ${listing.totalTurns} 轮轨迹 · 可解读 ${listing.turns.length} 轮`
+      // The window is a cap on what this surface keeps, not a property of the
+      // session: saying so is the difference between "there are 50" and "only
+      // the newest 50 are here".
+      const hidden = Number.isSafeInteger(listing.truncatedTurns) && listing.truncatedTurns > 0
+        ? `（更早的 ${listing.truncatedTurns} 轮未显示）`
+        : ''
+      return `共 ${listing.totalTurns} 轮轨迹 · 可解读 ${listing.turns.length} 轮${hidden}`
     }
 
     function turnCard(entry, analysis, onAnalyze) {
@@ -266,7 +307,7 @@ window.__ModuleLoader__.load({
         failed > 0 ? `${failed} 次失败` : '',
         entry.droppedToolCalls > 0 ? `另有 ${entry.droppedToolCalls} 次未纳入` : '',
       ].filter(Boolean).join(' · ')
-      return h('section', { className: 'ttis-turn', key: entry.turn },
+      return h('section', { className: 'ttis-turn', key: entry.turn, 'aria-busy': running || undefined },
         h('div', { className: 'ttis-turn-head' },
           h('span', { className: 'ttis-turn-no' }, `第 ${entry.turn} 轮`),
           h('span', { className: 'ttis-turn-count' }, summary),
@@ -284,22 +325,18 @@ window.__ModuleLoader__.load({
 
     function analysisPanel(analysis) {
       if (analysis.status === 'running') {
-        return h('div', { className: 'ttis-analysis' }, h('p', { className: 'ttis-muted' }, '正在调用模型解读这一轮…'))
+        return h('div', { className: 'ttis-analysis', role: 'status', 'aria-live': 'polite' },
+          h('p', { className: 'ttis-muted' }, '正在调用模型解读这一轮…'))
       }
-      if (analysis.status === 'error') {
-        return h('div', { className: 'ttis-analysis ttis-analysis-error' },
-          h('p', null, analysis.error.message),
-          analysis.error.hint ? h('p', { className: 'ttis-muted' }, analysis.error.hint) : null,
-          analysis.error.code ? h('p', { className: 'ttis-code' }, analysis.error.code) : null,
-        )
-      }
-      return h('div', { className: 'ttis-analysis' },
+      if (analysis.status === 'error') return errorBlock(analysis.error)
+      return h('div', { className: 'ttis-analysis', role: 'status', 'aria-live': 'polite' },
         h('div', { className: 'ttis-analysis-head' },
           h('span', null, '解读'),
           analysis.route
             ? h('span', { className: 'ttis-muted' }, `${analysis.route.provider} / ${analysis.route.model}`)
             : null,
           analysis.truncated ? h('span', { className: 'ttis-warn' }, '输出被 maxTokens 截断') : null,
+          analysis.usage ? h('span', { className: 'ttis-muted ttis-usage' }, usageLabel(analysis.usage)) : null,
         ),
         renderText(analysis.text),
       )
@@ -313,7 +350,9 @@ window.__ModuleLoader__.load({
       const apiRef = useRef(props.api)
       apiRef.current = props.api
 
-      const [listing, setListing] = useState({ status: 'loading', turns: [], totalTurns: 0, route: null, error: null })
+      const [listing, setListing] = useState({
+        status: 'loading', turns: [], totalTurns: 0, truncatedTurns: 0, route: null, limits: null, error: null,
+      })
       const [analyses, setAnalyses] = useState(() => new Map())
       const [reloadToken, setReloadToken] = useState(0)
       // Identifies the newest listing request. A response is applied only while
@@ -322,6 +361,8 @@ window.__ModuleLoader__.load({
       const listingRequest = useRef(0)
       /** The listing read currently in flight, so a newer one can abort it. */
       const listingAbort = useRef(null)
+      /** In-flight analyses by turn, so leaving the panel can cancel them. */
+      const analyzeAborts = useRef(new Map())
       // Seeded from the module-level store so the override survives this view
       // being unmounted and remounted, while still dying with the page: it is
       // transient instruction text, not saved state.
@@ -365,7 +406,9 @@ window.__ModuleLoader__.load({
             status: 'ready',
             turns: Array.isArray(value?.turns) ? value.turns : [],
             totalTurns: Number.isSafeInteger(value?.totalTurns) ? value.totalTurns : 0,
+            truncatedTurns: Number.isSafeInteger(value?.truncatedTurns) ? value.truncatedTurns : 0,
             route: value?.route ?? null,
+            limits: value?.limits ?? null,
             error: null,
           })
         }).catch(error => {
@@ -392,26 +435,70 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, reloadToken, pullListing])
 
+      /**
+       * Both bits of state below belong to exactly one session.
+       *
+       * The framework remounts the view on a session switch today, so this is
+       * defence in depth: if an instance were ever reused, turn 3 of one session
+       * must not show another session's interpretation under it.
+       */
+      useEffect(() => {
+        setAnalyses(new Map())
+        setOverride(overrideNotes.get(sessionId) ?? '')
+      }, [sessionId])
+
+      /**
+       * A model call may run for minutes; it must not outlive the panel that
+       * asked for it, and the host can only stop it if the request is aborted.
+       */
+      useEffect(() => () => {
+        for (const controller of analyzeAborts.current.values()) controller.abort()
+        analyzeAborts.current.clear()
+      }, [sessionId])
+
       const analyze = useCallback(turn => {
+        // One request per turn: re-clicking replaces the request instead of
+        // racing it, while analyses of other turns stay independent.
+        const aborts = analyzeAborts.current
+        aborts.get(turn)?.abort()
+        const controller = new AbortController()
+        aborts.set(turn, controller)
         setAnalyses(previous => new Map(previous).set(turn, { status: 'running' }))
-        apiRef.current.analyzeTurn(turn, overrideRef.current.trim()).then(value => {
+        apiRef.current.analyzeTurn(turn, overrideRef.current.trim(), controller.signal).then(value => {
           setAnalyses(previous => new Map(previous).set(turn, {
             status: 'ready',
             text: typeof value?.text === 'string' ? value.text : '',
             route: value?.route ?? null,
             truncated: value?.truncated === true,
+            usage: usageOf(value?.usage),
           }))
           // The host re-folds the log for every analyze, so the evidence it just
           // interpreted can be newer than the counts this card was rendered
           // from. Sync them back without disturbing what the panel shows.
           pullListing(true)
         }).catch(error => {
+          // An aborted request was cancelled on purpose (unmount, session
+          // switch, or a newer click); it is not a failure to show.
+          if (error?.name === 'AbortError') return
           setAnalyses(previous => new Map(previous).set(turn, { status: 'error', error: describe(error) }))
           // A stale card is the one failure a fresh listing explains: the turn
           // is still listed, but the host no longer finds tool calls in it.
           if (error?.code === 'TURN_NOT_FOUND') pullListing(true)
+        }).finally(() => {
+          if (aborts.get(turn) === controller) aborts.delete(turn)
         })
       }, [pullListing])
+
+      /**
+       * The turn list is memoized on its own inputs so typing in the override box
+       * does not re-render every card and re-parse every interpretation.
+       */
+      const body = useMemo(() => {
+        if (listing.status === 'error') return errorBlock(listing.error)
+        if (listing.status === 'loading') return h('p', { className: 'ttis-empty' }, '正在读取会话轨迹…')
+        if (listing.turns.length === 0) return h('p', { className: 'ttis-empty' }, '这个会话还没有带工具调用的轮次。')
+        return listing.turns.map(entry => turnCard(entry, analyses.get(entry.turn), analyze))
+      }, [listing, analyses, analyze])
 
       if (sessionId === '') {
         return h('div', { className: 'ttis-root' }, h('p', { className: 'ttis-empty' }, '请先打开一个会话。'))
@@ -423,6 +510,12 @@ window.__ModuleLoader__.load({
       // says which prompt the next analysis will use, never a live character
       // count.
       const overrideActive = override.trim() !== ''
+      // `null` means this host did not report the cap (an older plugin version),
+      // which keeps the browser-side behaviour exactly as it was.
+      const maxOverrideChars = Number.isSafeInteger(listing.limits?.maxOverrideChars)
+        ? listing.limits.maxOverrideChars
+        : null
+      const overrideDisabled = maxOverrideChars === 0
       return h('div', { className: 'ttis-root' },
         h('header', { className: 'ttis-head' },
           h('div', { className: 'ttis-head-text' },
@@ -449,26 +542,22 @@ window.__ModuleLoader__.load({
             className: 'ttis-override-input',
             rows: 2,
             value: override,
-            placeholder: '非空时完全替换默认系统提示词，例如：只关注风险，不要复述过程。留空则使用默认提示词。',
+            // The cap is configuration, so the box enforces the host's number
+            // instead of letting an over-long prompt be rejected only on click.
+            maxLength: maxOverrideChars === null ? undefined : maxOverrideChars,
+            disabled: overrideDisabled,
+            placeholder: overrideDisabled
+              ? '本部署已禁用提示词覆盖。'
+              : '非空时完全替换默认系统提示词，例如：只关注风险，不要复述过程。留空则使用默认提示词。',
             onChange: event => updateOverride(event.target.value),
           }),
-          h('p', { className: 'ttis-override-note' }, overrideActive
-            ? '将用这段自定义提示词覆盖默认解读提示词（对所有轮次的「分析」生效，不写入会话日志）。默认提示词的安全边界也会被一并替换。'
-            : '留空 = 使用默认提示词；填写后将完全替换系统提示词。只影响后续的「分析」，不写入会话日志。'),
+          h('p', { className: 'ttis-override-note' }, overrideDisabled
+            ? '本部署已禁用提示词覆盖（maxOverrideChars = 0），始终使用默认提示词。'
+            : overrideActive
+              ? '将用这段自定义提示词覆盖默认解读提示词（对所有轮次的「分析」生效，不写入会话日志）。默认提示词的安全边界也会被一并替换。'
+              : '留空 = 使用默认提示词；填写后将完全替换系统提示词。只影响后续的「分析」，不写入会话日志。'),
         ),
-        h('div', { className: 'ttis-body' },
-          listing.status === 'error'
-            ? h('div', { className: 'ttis-analysis ttis-analysis-error' },
-              h('p', null, listing.error.message),
-              listing.error.hint ? h('p', { className: 'ttis-muted' }, listing.error.hint) : null,
-              listing.error.code ? h('p', { className: 'ttis-code' }, listing.error.code) : null,
-            )
-            : listing.status === 'loading'
-              ? h('p', { className: 'ttis-empty' }, '正在读取会话轨迹…')
-              : listing.turns.length === 0
-                ? h('p', { className: 'ttis-empty' }, '这个会话还没有带工具调用的轮次。')
-                : listing.turns.map(entry => turnCard(entry, analyses.get(entry.turn), analyze)),
-        ),
+        h('div', { className: 'ttis-body' }, body),
       )
     }
 
